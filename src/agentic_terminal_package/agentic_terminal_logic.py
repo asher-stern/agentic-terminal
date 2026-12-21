@@ -38,6 +38,11 @@ from typing_extensions import TypedDict
 
 from terminal_pane_code import TerminalPane
 
+try:
+    from agentic_terminal_package import prompt_command_inject_code
+except ImportError:  # running this file directly as a script
+    import prompt_command_inject_code
+
 # A command output longer than this is truncated in history reports:
 # the first and last _HISTORY_KEEP_CHARS are kept.
 _HISTORY_MAX_CHARS = 1200
@@ -415,20 +420,15 @@ def build_agent_graph(
         }
 
     def node_inject_prompt_detection(state: AgentState):
-        """Deterministically injects bash's PROMPT_COMMAND-based
-        OSC 133;D prompt marker into the current (presumably remote)
-        shell - the user clicked "Let's do it!". No LLM call."""
-        terminal_tools.terminal.send_line(
-            "PROMPT_COMMAND='printf \"\\033]133;D\\007\"'"
+        """Detects the current (possibly remote) shell and injects the
+        appropriate OSC 133;D prompt marker into it - the user clicked
+        "Let's do it!". No LLM call."""
+        _, message = prompt_command_inject_code.inject_prompt_marker(
+            terminal_tools.terminal
         )
         return {
             "inject_prompt": False,
-            "messages": [
-                SystemMessage(
-                    "Prompt auto-detection was injected into the "
-                    "shell (PROMPT_COMMAND set)."
-                )
-            ],
+            "messages": [SystemMessage(message)],
         }
 
     def node_generate_trailing_message(state: AgentState):
