@@ -28,12 +28,14 @@ try:
         TerminalTools,
         build_agent_graph,
     )
-    from agentic_terminal_package.agent_factory import get_llm
+    from agentic_terminal_package.agent_factory import AgentConfig
+    from agentic_terminal_package.config_ui_code import ConfigScreen
 except ImportError:  # running this file directly as a script
     from terminal_pane_code import TerminalPane
     from chat_pane_code import ChatPane
     from agentic_terminal_logic import TerminalTools, build_agent_graph
-    from agent_factory import get_llm
+    from agent_factory import AgentConfig
+    from config_ui_code import ConfigScreen
 
 
 _DIVIDER_HEIGHT = 6
@@ -57,20 +59,9 @@ class AgenticTerminalApp:
         # thread_id pins all invocations to one persisted conversation.
         self._agent_config = {"configurable": {"thread_id": "main"}}
 
-        try:
-            self._agent = build_agent_graph(
-                get_llm(),
-                self._tools,
-                command_started=self._ui_command_started,
-                command_finished=self._ui_command_finished,
-                display=self._ui_display,
-                checkpointer=InMemorySaver(),
-            )
-        except Exception as exc:
-            self._agent = None
-            self._init_error = str(exc)
-        else:
-            self._init_error = None
+        self._config = AgentConfig.load()
+        self._agent = None
+        self._init_error = None
 
         self._chat_container = ft.Container(
             content=self._chat_pane, expand=50
@@ -88,22 +79,93 @@ class AgenticTerminalApp:
             mouse_cursor=ft.MouseCursor.RESIZE_UP_DOWN,
         )
 
-        self._page.add(
-            ft.Column(
-                controls=[
-                    self._chat_container,
-                    divider,
-                    self._terminal_container,
-                ],
-                expand=True,
-                spacing=0,
-            )
+        self._main_view = ft.Column(
+            controls=[
+                self._chat_container,
+                divider,
+                self._terminal_container,
+            ],
+            expand=True,
+            spacing=0,
+        )
+        self._view = ft.Container(content=self._main_view, expand=True)
+        self._page.add(self._view)
+
+        self._page.appbar = ft.AppBar(
+            title=ft.Text("Agentic Terminal"),
+            actions=[
+                ft.IconButton(
+                    ft.Icons.SETTINGS,
+                    tooltip="Configuration",
+                    on_click=self._on_open_settings,
+                )
+            ],
         )
 
+        if self._config_ready():
+            self._build_agent()
+            self._report_init_error()
+        else:
+            self._show_config(allow_cancel=False)
+
+    # ------------------------------------------------------------------
+    # Configuration screen and agent (re)construction
+    # ------------------------------------------------------------------
+
+    def _config_ready(self) -> bool:
+        """True when the stored configuration is complete enough to
+        build the LLM without asking the user anything."""
+        cfg = self._config
+        provider = cfg.default_provider
+        return (
+            cfg.config_path().exists()
+            and bool(provider)
+            and bool(cfg.default_model)
+            and cfg.has_api_key(provider)
+            and not cfg.requires_password()
+        )
+
+    def _build_agent(self):
+        """(Re)builds the LangGraph agent from the current config."""
+        try:
+            self._agent = build_agent_graph(
+                self._config.get_llm(),
+                self._tools,
+                command_started=self._ui_command_started,
+                command_finished=self._ui_command_finished,
+                display=self._ui_display,
+                checkpointer=InMemorySaver(),
+            )
+        except Exception as exc:
+            self._agent = None
+            self._init_error = str(exc)
+        else:
+            self._init_error = None
+
+    def _report_init_error(self):
         if self._init_error is not None:
             self._chat_pane.add_agent_message(
                 f"**Agent unavailable:** {self._init_error}"
             )
+
+    def _show_config(self, allow_cancel: bool):
+        self._view.content = ConfigScreen(
+            self._config,
+            on_done=self._on_config_done,
+            allow_cancel=allow_cancel,
+        )
+        self._view.update()
+
+    def _on_config_done(self, saved: bool):
+        if saved:
+            self._build_agent()
+        self._view.content = self._main_view
+        self._view.update()
+        if saved:
+            self._report_init_error()
+
+    def _on_open_settings(self, e):
+        self._show_config(allow_cancel=True)
 
     # ------------------------------------------------------------------
     # Agent-facing callbacks (fired on LangGraph executor threads;

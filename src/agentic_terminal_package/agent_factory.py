@@ -186,6 +186,9 @@ class AgentConfig:
         self._data.setdefault("security-method", METHOD_NO)
         self._data.setdefault("keys", {})
         self._unlocked_key: bytes | None = None
+        # Keys kept only in memory (session-only); never written to the
+        # config file, gone when the app exits.
+        self._session_keys: dict[str, str] = {}
 
     # ---------- loading / saving ----------
 
@@ -346,13 +349,26 @@ class AgentConfig:
     def set_api_key(self, provider: str, api_key: str) -> None:
         self._data["keys"][provider] = self._encrypt_value(api_key)
 
+    def set_session_api_key(self, provider: str, api_key: str) -> None:
+        """Stores a key in memory only; it is never saved to the file."""
+        self._session_keys[provider] = api_key
+
     def get_api_key(self, provider: str) -> str:
+        if provider in self._session_keys:
+            return self._session_keys[provider]
         token = self._data["keys"].get(provider)
         if token is None:
             raise RuntimeError(
                 f"No API key stored for provider {provider!r}."
             )
         return self._decrypt_value(token)
+
+    def has_api_key(self, provider: str) -> bool:
+        """True if a key exists for the provider (session or file)."""
+        return (
+            provider in self._session_keys
+            or provider in self._data["keys"]
+        )
 
     def remove_api_key(self, provider: str) -> None:
         self._data["keys"].pop(provider, None)
