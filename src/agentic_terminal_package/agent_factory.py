@@ -19,20 +19,45 @@ configuration file under the user's per-OS config directory
 The file also stores ``default-provider`` and ``default-model`` so the
 user does not have to select them on every launch.
 
+Example configuration file::
+
+    security-method: password            # "no" | "password" | "keyring"
+    kdf-salt: <urlsafe-b64>              # only for "password" mode
+    unlock-check: <fernet token>         # password canary, "password" only
+    default-provider: openai
+    default-model: gpt-5.6-luna
+    keys:                                # Fernet token per provider
+      openai: gAAAAA...
+      anthropic: gAAAAA...
+    provider-options:                    # optional, per provider
+      my-vllm:                           # a custom OpenAI-compatible
+        base-url: https://gpu.internal/v1  # endpoint; enables using it
+      openai:                            #   as a provider name
+        base-url: https://proxy.corp/v1  # overrides the preset URL
+
+Supported provider names for ``keys``/``default-provider`` are the
+registry entries below (``openai``, ``anthropic``, ``gemini``, ``xai``,
+``qwen``, ``deepseek``, ``openrouter``, ``ollama``, ``lmstudio``) plus
+any custom name that has a ``base-url`` under ``provider-options``
+(OpenAI-compatible API assumed). OpenAI-compatible providers reuse
+``langchain_openai.ChatOpenAI`` with a different ``base_url``.
+
 Author: Asher Stern
 Date: December 20, 2026
 """
 
 import base64
+import importlib
 import os
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-from langchain_openai import ChatOpenAI
+from langchain_core.language_models import BaseChatModel
 from platformdirs import user_config_dir
 
 _APP_NAME = "agentic-terminal"
@@ -47,44 +72,99 @@ _DEFAULT_FERNET_KEY = b"9KlO2jZbq_jw9C6oIICB36EYkPSrgIW2QFkLunyXwwk="
 
 _PBKDF2_ITERATIONS = 600_000
 
+# Fixed plaintext encrypted into the "unlock-check" field in password
+# mode; decrypting it proves the entered password is correct.
+_UNLOCK_CANARY = b"agentic-terminal-unlock-check"
+
+# Pip package that provides each provider's chat-model module, used in
+# error messages when the package is not installed.
+_PROVIDER_PIP_NAMES = {
+    "langchain_openai": "langchain-openai",
+    "langchain_anthropic": "langchain-anthropic",
+    "langchain_google_genai": "langchain-google-genai",
+    "langchain_xai": "langchain-xai",
+}
+
+
+@dataclass(frozen=True)
+class _Provider:
+    """How to construct the LangChain chat model for a provider."""
+
+    module: str
+    cls_name: str
+    base_url: str | None = None  # OpenAI-compatible preset endpoint
+
+
+# Provider registry. Entries whose provider exposes an OpenAI-compatible
+# API reuse langchain_openai.ChatOpenAI with a preset base_url.
+_PROVIDERS: dict[str, _Provider] = {
+    "openai": _Provider("langchain_openai", "ChatOpenAI"),
+    "anthropic": _Provider("langchain_anthropic", "ChatAnthropic"),
+    "gemini": _Provider(
+        "langchain_google_genai", "ChatGoogleGenerativeAI"
+    ),
+    "xai": _Provider("langchain_xai", "ChatXAI"),
+    "qwen": _Provider(
+        "langchain_openai",
+        "ChatOpenAI",
+        base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    ),
+    "deepseek": _Provider(
+        "langchain_openai", "ChatOpenAI", base_url="https://api.deepseek.com"
+    ),
+    "openrouter": _Provider(
+        "langchain_openai",
+        "ChatOpenAI",
+        base_url="https://openrouter.ai/api/v1",
+    ),
+    "ollama": _Provider(
+        "langchain_openai",
+        "ChatOpenAI",
+        base_url="http://localhost:11434/v1",
+    ),
+    "lmstudio": _Provider(
+        "langchain_openai",
+        "ChatOpenAI",
+        base_url="http://localhost:1234/v1",
+    ),
+}
+
+
+def known_providers() -> list[str]:
+    """All provider names in the registry (installed or not)."""
+    return list(_PROVIDERS.keys())
+
+
+def supported_providers() -> list[str]:
+    """Registry provider names whose LangChain package is importable."""
+    return [
+        name
+        for name, p in _PROVIDERS.items()
+        if importlib.util.find_spec(p.module) is not None
+    ]
+
+
+def _load_chat_class(provider_name: str, module_name: str, cls_name: str):
+    try:
+        module = importlib.import_module(module_name)
+    except ImportError:
+        pip_name = _PROVIDER_PIP_NAMES.get(module_name, module_name)
+        raise RuntimeError(
+            f"Provider {provider_name!r} requires the {pip_name!r} "
+            f"package. Install it with: pip install {pip_name}"
+        )
+    return getattr(module, cls_name)
+
+
 METHOD_NO = "no"
 METHOD_PASSWORD = "password"
 METHOD_KEYRING = "keyring"
 _SECURITY_METHODS = (METHOD_NO, METHOD_PASSWORD, METHOD_KEYRING)
 
 
-def _derive_fernet_key(password: str, salt: bytes) -> bytes:
-    """Derives a Fernet key from a user password via PBKDF2-HMAC-SHA256."""
-    kdf = PBKDF2HMAC(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=salt,
-        iterations=_PBKDF2_ITERATIONS,
-    )
-    return base64.urlsafe_b64encode(kdf.derive(password.encode("utf-8")))
-
-
-def _keyring_available() -> bool:
-    try:
-        import keyring
-        import keyring.backends.fail
-
-        return not isinstance(
-            keyring.get_keyring(), keyring.backends.fail.Keyring
-        )
-    except Exception:
-        return False
-
-
-def _keyring_load_key() -> bytes:
-    """Fetches the Fernet key from the OS keyring, creating it if absent."""
-    import keyring
-
-    stored = keyring.get_password(_KEYRING_SERVICE, _KEYRING_USERNAME)
-    if stored is None:
-        stored = Fernet.generate_key().decode("ascii")
-        keyring.set_password(_KEYRING_SERVICE, _KEYRING_USERNAME, stored)
-    return stored.encode("ascii")
+def get_llm():
+    """Convenience wrapper: load the config file and build the LLM."""
+    return AgentConfig.load().get_llm()
 
 
 class AgentConfig:
@@ -160,6 +240,14 @@ class AgentConfig:
                 "ascii"
             )
             self._unlocked_key = password.encode("utf-8")
+            self._data["kdf-salt"] = new_salt
+            # Canary token lets unlock() verify the password even when
+            # no API keys are stored yet.
+            self._data["unlock-check"] = (
+                self._password_fernet()
+                .encrypt(_UNLOCK_CANARY)
+                .decode("ascii")
+            )
         elif method == METHOD_KEYRING:
             if not _keyring_available():
                 # No backend to hold the key: degrade to password mode.
@@ -171,10 +259,9 @@ class AgentConfig:
 
         old_method = self._data["security-method"]
         self._data["security-method"] = method
-        if new_salt is not None:
-            self._data["kdf-salt"] = new_salt
-        elif old_method == METHOD_PASSWORD:
+        if old_method == METHOD_PASSWORD and method != METHOD_PASSWORD:
             self._data.pop("kdf-salt", None)
+            self._data.pop("unlock-check", None)
 
         for provider, key in plaintexts.items():
             self.set_api_key(provider, key)
@@ -185,17 +272,21 @@ class AgentConfig:
 
     def unlock(self, password: str) -> bool:
         """
-        Verifies the user password for 'password' mode by attempting to
-        decrypt one stored key. Returns True on success. For non-password
-        modes (or an empty key store) it always returns True.
+        Verifies the user password for 'password' mode by decrypting the
+        "unlock-check" canary written when the mode was enabled. Returns
+        True on success. For non-password modes it always returns True.
         """
         if self.security_method != METHOD_PASSWORD:
             return True
+        canary = self._data.get("unlock-check")
+        if canary is None:
+            raise RuntimeError(
+                "Configuration is in 'password' mode but has no "
+                "'unlock-check' field."
+            )
         try:
             self._unlocked_key = password.encode("utf-8")
-            providers = self.list_providers()
-            if providers:
-                self.get_api_key(providers[0])
+            self._password_fernet().decrypt(canary.encode("ascii"))
             return True
         except InvalidToken:
             self._unlocked_key = None
@@ -287,14 +378,39 @@ class AgentConfig:
     def default_model(self, model: str) -> None:
         self._data["default-model"] = model
 
+    # ---------- provider options ----------
+
+    def provider_base_url(self, provider: str) -> str | None:
+        """The user-configured base-url override for a provider, if any."""
+        options = self._data.get("provider-options") or {}
+        return (options.get(provider) or {}).get("base-url")
+
+    def set_provider_base_url(self, provider: str, url: str | None) -> None:
+        """
+        Sets (or clears, with None) the base-url for a provider. Setting a
+        base-url for a name outside the registry defines a custom
+        OpenAI-compatible provider.
+        """
+        options = self._data.setdefault("provider-options", {})
+        entry = options.setdefault(provider, {})
+        if url is None:
+            entry.pop("base-url", None)
+            if not entry:
+                options.pop(provider, None)
+        else:
+            entry["base-url"] = url
+        if not options:
+            self._data.pop("provider-options", None)
+
     # ---------- LLM ----------
 
     def get_llm(
         self, provider: str | None = None, model: str | None = None
-    ) -> ChatOpenAI:
+    ) -> BaseChatModel:
         """
         Builds a LangChain chat model from the stored configuration.
-        Currently only the OpenAI provider is supported.
+        Providers come from the registry, or from `provider-options`
+        (a custom name with a base-url is treated as OpenAI-compatible).
         """
         provider = provider or self.default_provider
         model = model or self.default_model
@@ -302,15 +418,64 @@ class AgentConfig:
             raise RuntimeError("No default provider configured.")
         if not model:
             raise RuntimeError("No default model configured.")
+
+        preset = _PROVIDERS.get(provider)
+        base_url = self.provider_base_url(provider)
+        if preset is None:
+            # Custom provider: allowed only as an OpenAI-compatible
+            # endpoint defined via provider-options.
+            if base_url is None:
+                raise RuntimeError(
+                    f"Unsupported provider: {provider!r}. "
+                    f"Supported: {', '.join(known_providers())}. To use "
+                    f"a custom OpenAI-compatible endpoint, set a "
+                    f"'base-url' for it under 'provider-options'."
+                )
+            preset = _Provider("langchain_openai", "ChatOpenAI")
+
         api_key = self.get_api_key(provider)
-        if provider == "openai":
-            return ChatOpenAI(model=model, api_key=api_key)
-        raise RuntimeError(f"Unsupported provider: {provider!r}")
+        chat_cls = _load_chat_class(
+            provider, preset.module, preset.cls_name
+        )
+        kwargs = {"model": model, "api_key": api_key}
+        effective_base_url = base_url or preset.base_url
+        if effective_base_url:
+            kwargs["base_url"] = effective_base_url
+        return chat_cls(**kwargs)
 
 
-def get_llm():
-    """Convenience wrapper: load the config file and build the LLM."""
-    return AgentConfig.load().get_llm()
+def _derive_fernet_key(password: str, salt: bytes) -> bytes:
+    """Derives a Fernet key from a user password via PBKDF2-HMAC-SHA256."""
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=_PBKDF2_ITERATIONS,
+    )
+    return base64.urlsafe_b64encode(kdf.derive(password.encode("utf-8")))
+
+
+def _keyring_available() -> bool:
+    try:
+        import keyring
+        import keyring.backends.fail
+
+        return not isinstance(
+            keyring.get_keyring(), keyring.backends.fail.Keyring
+        )
+    except Exception:
+        return False
+
+
+def _keyring_load_key() -> bytes:
+    """Fetches the Fernet key from the OS keyring, creating it if absent."""
+    import keyring
+
+    stored = keyring.get_password(_KEYRING_SERVICE, _KEYRING_USERNAME)
+    if stored is None:
+        stored = Fernet.generate_key().decode("ascii")
+        keyring.set_password(_KEYRING_SERVICE, _KEYRING_USERNAME, stored)
+    return stored.encode("ascii")
 
 
 def main():
