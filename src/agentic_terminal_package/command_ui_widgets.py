@@ -21,6 +21,9 @@ import flet as ft
 
 _DOT_SIZE = 12
 _BLINK_PERIOD = 1.2  # seconds for a full fade out + fade in
+_COMMAND_SIZE = 24
+_LABEL_SIZE = 20
+_BUTTON_STYLE = ft.ButtonStyle(text_style=ft.TextStyle(size=_LABEL_SIZE))
 
 
 class CommandStatusWidget(ft.Container):
@@ -56,7 +59,7 @@ class CommandStatusWidget(ft.Container):
         )
         command_text = ft.Text(
             command,
-            size=18,
+            size=_COMMAND_SIZE,
             color=ft.Colors.BLACK,
             font_family="monospace",
             expand=True,  # lets a long command wrap to the next line
@@ -64,6 +67,7 @@ class CommandStatusWidget(ft.Container):
         done_button = ft.FilledButton(
             "Command already done but not detected? Click here.",
             icon=ft.Icons.CHECK_CIRCLE_OUTLINE,
+            style=_BUTTON_STYLE,
             on_click=self._handle_not_detected,
         )
 
@@ -78,7 +82,7 @@ class CommandStatusWidget(ft.Container):
                 ft.Text(
                     "Automatically detecting whether the command "
                     "is done.",
-                    size=14,
+                    size=_LABEL_SIZE,
                     color=ft.Colors.GREY_700,
                     text_align=ft.TextAlign.CENTER,
                 ),
@@ -96,7 +100,7 @@ class CommandStatusWidget(ft.Container):
                 ft.Text(
                     "It seems that you are in a remote shell. Let's "
                     "try to inject auto-detection to your shell.",
-                    size=14,
+                    size=_LABEL_SIZE,
                     color=ft.Colors.BLACK,
                     text_align=ft.TextAlign.CENTER,
                 ),
@@ -105,10 +109,12 @@ class CommandStatusWidget(ft.Container):
                         ft.FilledButton(
                             "Let's do it!",
                             icon=ft.Icons.ROCKET_LAUNCH_OUTLINED,
+                            style=_BUTTON_STYLE,
                             on_click=self._handle_inject,
                         ),
                         ft.OutlinedButton(
                             "Not now.",
+                            style=_BUTTON_STYLE,
                             on_click=self._handle_done_plain,
                         ),
                     ],

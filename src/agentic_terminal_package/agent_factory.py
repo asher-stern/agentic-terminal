@@ -183,7 +183,7 @@ class AgentConfig:
     def __init__(self, path: Path, data: dict):
         self._path = path
         self._data = data
-        self._data.setdefault("security-method", METHOD_NO)
+        self._data.setdefault("security-method", METHOD_KEYRING)
         self._data.setdefault("keys", {})
         self._unlocked_key: bytes | None = None
         # Keys kept only in memory (session-only); never written to the

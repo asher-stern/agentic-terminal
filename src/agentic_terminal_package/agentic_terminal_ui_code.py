@@ -88,7 +88,15 @@ class AgenticTerminalApp:
             expand=True,
             spacing=0,
         )
-        self._view = ft.Container(content=self._main_view, expand=True)
+        # Both views stay on the page and are toggled with ``visible``:
+        # removing the main view would unmount the terminal pane, which
+        # terminates its shell.
+        self._config_view = ft.Container(expand=True, visible=False)
+        self._view = ft.Column(
+            controls=[self._main_view, self._config_view],
+            expand=True,
+            spacing=0,
+        )
         self._page.add(self._view)
 
         self._page.appbar = ft.AppBar(
@@ -149,19 +157,32 @@ class AgenticTerminalApp:
             )
 
     def _show_config(self, allow_cancel: bool):
-        self._view.content = ConfigScreen(
+        self._config_view.content = ConfigScreen(
             self._config,
             on_done=self._on_config_done,
             allow_cancel=allow_cancel,
         )
+        self._main_view.visible = False
+        self._config_view.visible = True
         self._view.update()
 
-    def _on_config_done(self, saved: bool):
-        if saved:
+    def _on_config_done(self, result: str):
+        if result == "deleted":
+            # Fresh config object: drops session keys and any unlocked
+            # password held by the old one. Then show the same
+            # first-run screen as a brand-new launch.
+            self._config = AgentConfig.load()
+            self._agent = None
+            self._init_error = "No configuration found."
+            self._show_config(allow_cancel=False)
+            return
+        if result == "saved":
             self._build_agent()
-        self._view.content = self._main_view
+        self._config_view.content = None
+        self._config_view.visible = False
+        self._main_view.visible = True
         self._view.update()
-        if saved:
+        if result == "saved":
             self._report_init_error()
 
     def _on_open_settings(self, e):
@@ -239,6 +260,7 @@ class AgenticTerminalApp:
 def app_main(page: ft.Page):
     page.title = "Agentic Terminal"
     page.theme_mode = ft.ThemeMode.LIGHT
+    page.window.maximized = True
     page.padding = 0
     AgenticTerminalApp(page)
 
