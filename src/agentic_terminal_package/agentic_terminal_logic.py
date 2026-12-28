@@ -285,7 +285,6 @@ a follow-up command is needed. Reply with exactly one word: DONE or FOLLOWUP."""
 
 _HISTORY_ITEMS = 10  # how many recent commands Node_get_history fetches
 
-
 def _filtered_message(text):
     """
     Returns the message text, or "" if it is an "NA" response:
@@ -368,7 +367,7 @@ def build_agent_graph(
                 "(includes commands the user ran manually):\n"
                 f"{activity}"
             )
-        return {"messages": [SystemMessage(context)]}
+        return {"messages": [HumanMessage(context)]}
 
     def node_generate_leading_message(state: AgentState):
         """Generates the optional pre-command Markdown message. Always
@@ -432,7 +431,7 @@ def build_agent_graph(
                 terminal_tools.executed_commands[-1]
             ],
             "messages": [
-                SystemMessage(
+                HumanMessage(
                     f"Command `{command}` finished. Output:\n{output}"
                 )
             ],
@@ -460,7 +459,7 @@ def build_agent_graph(
         )
         return {
             "inject_prompt": False,
-            "messages": [SystemMessage(message)],
+            "messages": [HumanMessage(message)],
         }
 
     def node_generate_trailing_message(state: AgentState):
