@@ -74,6 +74,9 @@ class AgentState(TypedDict):
     # Set when the user asked to inject prompt detection into the
     # (presumably remote) shell after a manually-marked command.
     inject_prompt: bool
+    # Result of Node_sanity_check for the last command: "" / "ok" /
+    # "fail-and-inject-possible" / "fail-and-inject-impossible".
+    sanity: str
     executed_commands: Annotated[list[ExecutedCommand], operator.add]
     leading_message: str
     trailing_message: str
@@ -260,8 +263,21 @@ exactly: NA"""
 
 _TRAILING_PROMPT = """The command(s) have now run; their captured output is \
 in the conversation. Write a short Markdown message to the user reporting \
-the result or answering the original question based on that output. If no \
-message is needed, output exactly: NA"""
+the result or answering the original question based on that output. \
+Rarely, a command may have failed and aborted the chain; in that case \
+report which command failed and what the error was. If no message is \
+needed, output exactly: NA"""
+
+_SANITY_PROMPT = """The last shell command and its captured terminal \
+output are in the conversation. Classify the outcome with exactly one \
+of these answers:
+OK - the command finished normally (even if its output is empty).
+FAIL-AND-INJECT-POSSIBLE - the command finished with an error, and the \
+shell still accepts commands (prompt detection could be injected).
+FAIL-AND-INJECT-IMPOSSIBLE - the command did not return to a usable \
+shell: it is stuck, waiting for input, or the terminal is otherwise \
+unusable, so prompt-detection injection would not work.
+Answer with exactly one of the three answers, nothing else."""
 
 _JUDGE_PROMPT = """Look at the conversation: the user's request, the commands \
 that ran, and their output. Decide whether the task is complete or whether \
@@ -380,6 +396,9 @@ def build_agent_graph(
             ]
         return {
             "pending_commands": commands,
+            # Reset the per-command sanity verdict at the start of each
+            # chain so a stale failure never aborts a fresh chain.
+            "sanity": "",
             "messages": [
                 AIMessage(f"Commands:\n{raw}" if commands else "NA")
             ],
@@ -418,6 +437,19 @@ def build_agent_graph(
                 )
             ],
         }
+
+    def node_sanity_check(state: AgentState):
+        """Asks the LLM whether the last command finished OK or
+        failed, and whether prompt-detection injection can still work.
+        On any parse failure the verdict defaults to "ok"."""
+        answer = _ask(_SANITY_PROMPT, state).strip().upper()
+        if "IMPOSSIBLE" in answer:
+            verdict = "fail-and-inject-impossible"
+        elif "FAIL" in answer:
+            verdict = "fail-and-inject-possible"
+        else:
+            verdict = "ok"
+        return {"sanity": verdict}
 
     def node_inject_prompt_detection(state: AgentState):
         """Detects the current (possibly remote) shell and injects the
@@ -458,13 +490,22 @@ def build_agent_graph(
         return "run" if state["pending_commands"] else "end"
 
     def _route_run(state: AgentState):
-        """Keep running while the queue has commands; then observe."""
+        """Keep running while the queue has commands; then observe.
+        A failed command (per the sanity check) aborts the chain."""
+        if state["sanity"] not in ("", "ok"):
+            return "observe"
         return "run" if state["current_command"] else "observe"
 
     def _route_after_single(state: AgentState):
-        """If the user asked for prompt-detection injection, do that
-        first; otherwise continue the run loop."""
-        return "inject" if state["inject_prompt"] else "continue"
+        """After the sanity check: inject prompt detection only if the
+        user asked for it AND the shell is still injectable; otherwise
+        continue the run loop."""
+        if (
+            state["inject_prompt"]
+            and state["sanity"] != "fail-and-inject-impossible"
+        ):
+            return "inject"
+        return "continue"
 
     def _route_judge(state: AgentState):
         return state["verdict"]
@@ -484,6 +525,7 @@ def build_agent_graph(
         "Node_run_command_or_commands", node_run_command_or_commands
     )
     graph.add_node("Node_run_single_command", node_run_single_command)
+    graph.add_node("Node_sanity_check", node_sanity_check)
     graph.add_node(
         "Node_inject_prompt_detection", node_inject_prompt_detection
     )
@@ -513,8 +555,9 @@ def build_agent_graph(
             "observe": "Node_generate_trailing_message",
         },
     )
+    graph.add_edge("Node_run_single_command", "Node_sanity_check")
     graph.add_conditional_edges(
-        "Node_run_single_command",
+        "Node_sanity_check",
         _route_after_single,
         {
             "inject": "Node_inject_prompt_detection",
