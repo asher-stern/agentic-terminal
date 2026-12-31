@@ -7,11 +7,15 @@
 
 **Agentic terminal: your AI agent to work with a command line terminal.**
 
+*Powered by
+[LangChain](https://github.com/langchain-ai/langchain) and
+[LangGraph](https://github.com/langchain-ai/langgraph).*
+
 A desktop application, consists of:
 1. An AI agent that plans and runs shell commands for you.
 2. A real embedded terminal (bottom pane) that you can type in yourself.
 
-It is BYOK — you supply your own LLM API key.
+This app is BYOK — you supply your own LLM API key. 
 
 ![Agentic Terminal](docs/screenshot.png)
 
