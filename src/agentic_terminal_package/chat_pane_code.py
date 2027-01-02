@@ -50,6 +50,9 @@ class ChatPane(ft.Container):
         super().__init__(**kwargs)
         self._on_submit = on_submit
         self._on_input_focus_change = on_input_focus_change
+        self._font_size = _FONT_SIZE
+        # (role, text) of every message shown, for Markdown export.
+        self._transcript = []
 
         self._messages = ft.ListView(
             controls=[],
@@ -109,13 +112,65 @@ class ChatPane(ft.Container):
     # Public API
     # ------------------------------------------------------------------
 
+    def _md_style_sheet(self) -> ft.MarkdownStyleSheet:
+        """The markdown stylesheet scaled to the current font size."""
+        size = self._font_size
+        return ft.MarkdownStyleSheet(
+            p_text_style=ft.TextStyle(color=ft.Colors.BLACK, size=size),
+            h1_text_style=ft.TextStyle(
+                color=ft.Colors.BLACK, size=size + 10
+            ),
+            h2_text_style=ft.TextStyle(
+                color=ft.Colors.BLACK, size=size + 7
+            ),
+            h3_text_style=ft.TextStyle(
+                color=ft.Colors.BLACK, size=size + 4
+            ),
+            h4_text_style=ft.TextStyle(
+                color=ft.Colors.BLACK, size=size + 2
+            ),
+            list_bullet_text_style=ft.TextStyle(
+                color=ft.Colors.BLACK, size=size
+            ),
+            code_text_style=ft.TextStyle(
+                font_family="monospace",
+                size=max(8, size - 3),
+            ),
+        )
+
+    def adjust_font_size(self, delta: int):
+        """Changes the chat font size by ``delta`` points and restyles
+        the input field and all existing messages."""
+        self._font_size = max(10, min(40, self._font_size + delta))
+        self._input.text_size = self._font_size
+        self._input.hint_style.size = self._font_size
+        for control in self._messages.controls:
+            inner = (
+                control.controls[0].content
+                if isinstance(control, ft.Row)
+                else control.content
+            )
+            if isinstance(inner, ft.Text):
+                inner.size = self._font_size
+            elif isinstance(inner, ft.Markdown):
+                inner.md_style_sheet = self._md_style_sheet()
+        self.update()
+
+    def export_markdown(self) -> str:
+        """Returns the whole conversation as Markdown text."""
+        parts = []
+        for role, text in self._transcript:
+            parts.append(f"### {role}\n\n{text}\n")
+        return "\n".join(parts)
+
     def add_user_message(self, text: str):
         """Appends a user message bubble to the conversation."""
+        self._transcript.append(("User", text))
         bubble = ft.Container(
             content=ft.Text(
                 text,
                 color=_USER_TEXT_COLOR,
-                size=_FONT_SIZE,
+                size=self._font_size,
                 selectable=True,
             ),
             bgcolor=_BUBBLE_COLOR,
@@ -130,6 +185,7 @@ class ChatPane(ft.Container):
 
     def add_agent_message(self, markdown_text: str):
         """Appends an agent message rendered as markdown."""
+        self._transcript.append(("Agent", markdown_text))
         self._messages.controls.append(
             ft.Container(
                 content=ft.Markdown(
@@ -138,30 +194,7 @@ class ChatPane(ft.Container):
                     extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
                     code_theme=ft.MarkdownCodeTheme.ATOM_ONE_LIGHT,
                     soft_line_break=True,
-                    md_style_sheet=ft.MarkdownStyleSheet(
-                        p_text_style=ft.TextStyle(
-                            color=ft.Colors.BLACK, size=_FONT_SIZE
-                        ),
-                        h1_text_style=ft.TextStyle(
-                            color=ft.Colors.BLACK, size=_FONT_SIZE + 10
-                        ),
-                        h2_text_style=ft.TextStyle(
-                            color=ft.Colors.BLACK, size=_FONT_SIZE + 7
-                        ),
-                        h3_text_style=ft.TextStyle(
-                            color=ft.Colors.BLACK, size=_FONT_SIZE + 4
-                        ),
-                        h4_text_style=ft.TextStyle(
-                            color=ft.Colors.BLACK, size=_FONT_SIZE + 2
-                        ),
-                        list_bullet_text_style=ft.TextStyle(
-                            color=ft.Colors.BLACK, size=_FONT_SIZE
-                        ),
-                        code_text_style=ft.TextStyle(
-                            font_family="monospace",
-                            size=_CODE_SIZE,
-                        ),
-                    ),
+                    md_style_sheet=self._md_style_sheet(),
                 ),
                 bgcolor=_AGENT_BG,
                 border_radius=_AGENT_RADIUS,

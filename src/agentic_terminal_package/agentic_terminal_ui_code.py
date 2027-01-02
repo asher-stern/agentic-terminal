@@ -17,6 +17,9 @@ Author: Asher Stern
 Date: December 02, 2026
 """
 
+import asyncio
+from pathlib import Path
+
 import flet as ft
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
@@ -30,17 +33,23 @@ try:
     )
     from agentic_terminal_package.agent_factory import AgentConfig
     from agentic_terminal_package.config_ui_code import ConfigScreen
+    from agentic_terminal_package import prompt_command_inject_code
 except ImportError:  # running this file directly as a script
     from terminal_pane_code import TerminalPane
     from chat_pane_code import ChatPane
     from agentic_terminal_logic import TerminalTools, build_agent_graph
     from agent_factory import AgentConfig
     from config_ui_code import ConfigScreen
+    import prompt_command_inject_code
 
 
 _DIVIDER_HEIGHT = 6
 _MIN_FLEX = 0.1
 _MAX_FLEX = 0.9
+_TOOLBAR_TEXT_SIZE = 20
+_TOOLBAR_BUTTON_STYLE = ft.ButtonStyle(
+    text_style=ft.TextStyle(size=_TOOLBAR_TEXT_SIZE)
+)
 
 
 class AgenticTerminalApp:
@@ -81,6 +90,7 @@ class AgenticTerminalApp:
 
         self._main_view = ft.Column(
             controls=[
+                self._build_toolbar(),
                 self._chat_container,
                 divider,
                 self._terminal_container,
@@ -99,22 +109,187 @@ class AgenticTerminalApp:
         )
         self._page.add(self._view)
 
-        self._page.appbar = ft.AppBar(
-            title=ft.Text("Agentic Terminal"),
-            actions=[
-                ft.IconButton(
-                    ft.Icons.SETTINGS,
-                    tooltip="Configuration",
-                    on_click=self._on_open_settings,
-                )
-            ],
-        )
-
         if self._config_ready():
             self._build_agent()
             self._report_init_error()
         else:
             self._show_config(allow_cancel=False)
+
+    # ------------------------------------------------------------------
+    # Toolbar
+    # ------------------------------------------------------------------
+
+    def _font_group(self, label: str, target) -> ft.Container:
+        """Label + minus/plus icon buttons controlling a pane's font,
+        framed as one logical group."""
+        return ft.Container(
+            content=ft.Row(
+                controls=[
+                    ft.Text(label, size=_TOOLBAR_TEXT_SIZE),
+                    ft.IconButton(
+                        ft.Icons.REMOVE,
+                        tooltip=f"{label} font: smaller",
+                        icon_size=22,
+                        on_click=lambda e: target(-2),
+                    ),
+                    ft.IconButton(
+                        ft.Icons.ADD,
+                        tooltip=f"{label} font: larger",
+                        icon_size=22,
+                        on_click=lambda e: target(2),
+                    ),
+                ],
+                spacing=0,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            border=ft.Border.all(1, ft.Colors.GREY_400),
+            border_radius=8,
+            padding=ft.Padding(8, 0, 4, 0),
+        )
+
+    def _build_toolbar(self) -> ft.Row:
+        controls = [
+            self._font_group("Chat", self._chat_pane.adjust_font_size),
+            self._font_group(
+                "Terminal", self._terminal_pane.adjust_font_size
+            ),
+            ft.VerticalDivider(width=12),
+            ft.TextButton(
+                "Title",
+                style=_TOOLBAR_BUTTON_STYLE,
+                on_click=self._on_title,
+            ),
+            ft.TextButton(
+                "Inject",
+                style=_TOOLBAR_BUTTON_STYLE,
+                on_click=self._on_inject,
+            ),
+            ft.TextButton(
+                "Download",
+                style=_TOOLBAR_BUTTON_STYLE,
+                on_click=self._on_download,
+            ),
+            ft.TextButton(
+                "Restart",
+                style=_TOOLBAR_BUTTON_STYLE,
+                on_click=self._on_restart,
+            ),
+            ft.Container(expand=True),
+            ft.Row(
+                controls=[
+                    ft.Text("Settings", size=_TOOLBAR_TEXT_SIZE),
+                    ft.IconButton(
+                        ft.Icons.SETTINGS,
+                        tooltip="Configuration",
+                        icon_size=24,
+                        on_click=self._on_open_settings,
+                    ),
+                ],
+                spacing=4,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+        ]
+        return ft.Row(
+            controls=controls,
+            spacing=4,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+
+    def _on_title(self, e):
+        """Opens a dialog to change the window's title."""
+        title_field = ft.TextField(
+            label="Window title",
+            value=self._page.title,
+            text_size=20,
+            width=420,
+        )
+
+        def _apply(e):
+            self._page.title = title_field.value or "Agentic Terminal"
+            self._page.update()
+            _close(e)
+
+        def _close(e):
+            self._page.pop_dialog()
+
+        dialog = ft.AlertDialog(
+            title=ft.Text("Window title", size=20),
+            content=title_field,
+            actions=[
+                ft.TextButton("Cancel", on_click=_close),
+                ft.FilledButton("OK", on_click=_apply),
+            ],
+        )
+        self._page.show_dialog(dialog)
+
+    def _on_inject(self, e):
+        """Proactively injects prompt detection into the current shell
+        (possibly a remote one, e.g. over ssh)."""
+        async def _do():
+            try:
+                _, message = await asyncio.to_thread(
+                    prompt_command_inject_code.inject_prompt_marker,
+                    self._terminal_pane,
+                )
+            except Exception as exc:
+                message = (
+                    f"Prompt-detection injection failed: {exc}"
+                )
+            self._chat_pane.add_agent_message(message)
+        self._page.run_task(_do)
+
+    def _on_download(self, e):
+        """Exports the whole chat plus the terminal's contents to a
+        Markdown file chosen by the user."""
+        async def _do():
+            picker = ft.FilePicker()
+            self._page.services.append(picker)
+            try:
+                path = await picker.save_file(
+                    dialog_title="Save session as Markdown",
+                    file_name="agentic-terminal-session.md",
+                    allowed_extensions=["md"],
+                )
+            finally:
+                self._page.services.remove(picker)
+            if not path:
+                return
+            chat_md = self._chat_pane.export_markdown()
+            birth_marker = getattr(
+                self._terminal_pane, "birth_marker", None
+            )
+            try:
+                terminal_text = (
+                    self._terminal_pane.capture_content_since(
+                        birth_marker
+                    )
+                    if birth_marker is not None
+                    else ""
+                )
+            except Exception:
+                terminal_text = ""
+            markdown = (
+                "# Agentic Terminal session\n\n"
+                "## Chat\n\n"
+                f"{chat_md or '_The chat is empty._'}\n\n"
+                "## Terminal\n\n"
+                "```\n"
+                f"{terminal_text}\n"
+                "```\n"
+            )
+            Path(path).write_text(markdown, encoding="utf-8")
+        self._page.run_task(_do)
+
+    def _on_restart(self, e):
+        """Restarts the app: a fresh chat pane and a fresh terminal.
+        The current shell is terminated."""
+        try:
+            self._terminal_pane.will_unmount()
+        except Exception:
+            pass
+        self._page.controls.clear()
+        AgenticTerminalApp(self._page)
+        self._page.update()
 
     # ------------------------------------------------------------------
     # Configuration screen and agent (re)construction

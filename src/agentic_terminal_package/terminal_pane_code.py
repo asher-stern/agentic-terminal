@@ -130,7 +130,7 @@ _CTRL_PUNCTUATION = {
     "/": b"\x1f",
 }
 
-_FONT_SIZE = 20
+_FONT_SIZE = 24
 _LINE_HEIGHT_FACTOR = 1.25
 _PANE_PADDING = 4
 # Short enough to never be clipped by the pane's width (a clipped probe
@@ -217,6 +217,26 @@ class _TrackedScreen(HistoryScreen):
         super().index()
         if will_commit:
             self.total_committed += 1
+
+    def resize(self, lines=None, columns=None):
+        # pyte shrinks a screen by dropping its top lines without moving
+        # the cursor along with the text, so the shell then redraws its
+        # prompt below the real one. Instead, drop the rows below the
+        # cursor first, and scroll the rest into the scrollback.
+        new_lines = lines or self.lines
+        if new_lines < self.lines:
+            excess = max(0, self.cursor.y - new_lines + 1)
+            for y in range(excess):
+                self.history.top.append(self.buffer[y])
+            self.total_committed += excess
+            kept = [self.buffer[y + excess] for y in range(new_lines)]
+            self.buffer.clear()
+            self.buffer.update(enumerate(kept))
+            self.cursor.y -= excess
+            self.lines = new_lines
+            self.set_margins()
+            self.dirty.update(range(new_lines))
+        super().resize(new_lines, columns)
 
 
 class TerminalMarker:
@@ -311,6 +331,7 @@ class TerminalPane(ft.Container):
         self._osc_pending = b""
 
         # Geometry.
+        self._font_size = _FONT_SIZE
         self._char_w = _EST_CHAR_WIDTH
         self._line_h = _EST_LINE_HEIGHT
         self._pane_size = None
@@ -391,7 +412,7 @@ class TerminalPane(ft.Container):
         # this class on the character grid.
         self._text = ft.Text(
             spans=[],
-            size=_FONT_SIZE,
+            size=self._font_size,
             font_family=_MONO_FONT,
             style=text_style,
             no_wrap=True,
@@ -436,17 +457,16 @@ class TerminalPane(ft.Container):
         # font, the DPI and the text scaling of the desktop). It must not
         # be a positioned Stack child - those do not report size changes -
         # so it sits in a Row, hidden underneath the opaque view.
+        self._probe_text = ft.Text(
+            "M" * _PROBE_LENGTH,
+            size=self._font_size,
+            font_family=_MONO_FONT,
+            style=text_style,
+            no_wrap=True,
+            on_size_change=self._on_probe_size,
+        )
         probe = ft.Row(
-            controls=[
-                ft.Text(
-                    "M" * _PROBE_LENGTH,
-                    size=_FONT_SIZE,
-                    font_family=_MONO_FONT,
-                    style=text_style,
-                    no_wrap=True,
-                    on_size_change=self._on_probe_size,
-                )
-            ],
+            controls=[self._probe_text],
         )
 
         # The hidden input field. It sits UNDER the view (so it never
@@ -520,6 +540,8 @@ class TerminalPane(ft.Container):
             self._shell,
             dimensions=(self._lines, self._cols),
             env=self._spawn_env(),
+            # Start in the user's home directory, not the app's cwd.
+            cwd=os.path.expanduser("~"),
         )
         # Marker at session start, used as the baseline for the first
         # capture_content_since call (e.g. user-activity tracking).
@@ -1028,6 +1050,23 @@ class TerminalPane(ft.Container):
                 if text:
                     # Terminal output cannot be "cut": Ctrl+Shift+X copies.
                     await self.page.clipboard.set(text)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Font size
+    # ------------------------------------------------------------------
+
+    def adjust_font_size(self, delta: int):
+        """Changes the terminal font size by ``delta`` points. The probe
+        re-measures the character grid, which triggers a resize of the
+        pyte screen and the pty."""
+        self._font_size = max(8, min(48, self._font_size + delta))
+        self._text.size = self._font_size
+        self._probe_text.size = self._font_size
+        try:
+            self._text.update()
+            self._probe_text.update()
         except Exception:
             pass
 
